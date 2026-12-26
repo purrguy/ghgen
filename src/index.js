@@ -2156,6 +2156,145 @@ async function handlePoolStats(request, env) {
     using_env_secret: !!env.UPLOAD_SECRET, pool_key_env: !!env.POOL_KEY, resend_env: !!env.RESEND_API_KEY });
 }
 
+function poolSecretOk(request, env) {
+  const secret = request.headers.get("X-Upload-Secret");
+  return !!(env.UPLOAD_SECRET && secret === env.UPLOAD_SECRET);
+}
+
+async function validatePoolCookie(cookie) {
+  if (!cookie) return { ok: false, reason: "missing_cookie" };
+  let res;
+  try {
+    res = await fetchTimeout("https://users.roblox.com/v1/users/authenticated", {
+      headers: {
+        "Cookie": `.ROBLOSECURITY=${cookie}`,
+        "Accept": "application/json",
+        "User-Agent": "GHGen-Worker/1.0",
+      },
+    }, 12000);
+  } catch (e) {
+    return { ok: false, reason: "fetch_failed" };
+  }
+  if (!res.ok) {
+    return { ok: false, reason: res.status === 401 || res.status === 403 ? "invalid_cookie" : `http_${res.status}` };
+  }
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!data || !data.id) return { ok: false, reason: "invalid_response" };
+  let rotated = null;
+  try {
+    const lines = typeof res.headers.getSetCookie === "function"
+      ? res.headers.getSetCookie()
+      : [res.headers.get("set-cookie") || ""];
+    for (const line of lines) {
+      const m = String(line || "").match(/(?:^|[;,]\s*)\.ROBLOSECURITY=([^;,\s]+)/);
+      if (m && m[1]) { rotated = decodeURIComponent(m[1]); break; }
+    }
+  } catch {}
+  return { ok: true, id: data.id, name: data.name || "", rotated: rotated || null };
+}
+
+// Pool admin: validate stored Roblox cookies in small batches and persist any
+// rotated .ROBLOSECURITY value the auth endpoint hands back. Never changes
+// pool status or issues accounts. Protected by X-Upload-Secret.
+async function handlePoolRecheck(request, env) {
+  if (!poolSecretOk(request, env)) return json({ ok: false, error: "unauthorized" }, 401);
+  let body = {};
+  try { body = await request.json(); } catch {}
+  const afterId = Math.max(parseInt(body.after_id || 0, 10) || 0, 0);
+  const limit = Math.min(Math.max(parseInt(body.limit || 20, 10) || 20, 1), 40);
+  const status = body.status === "available" || body.status === "issued" ? body.status : null;
+  const persist = body.persist !== false;
+  const rows = status
+    ? await env.DB.prepare(
+        `SELECT id, payload, status, region, issued_to FROM ghgen_pool WHERE id > ? AND status = ? ORDER BY id LIMIT ?`
+      ).bind(afterId, status, limit).all()
+    : await env.DB.prepare(
+        `SELECT id, payload, status, region, issued_to FROM ghgen_pool WHERE id > ? ORDER BY id LIMIT ?`
+      ).bind(afterId, limit).all();
+  const list = rows.results || [];
+  const out = [];
+  let valid = 0, invalid = 0, updated = 0;
+  let lastId = afterId;
+  for (const row of list) {
+    lastId = Number(row.id);
+    let dec = null;
+    try { dec = await decryptPayload(env, row.payload); } catch {
+      invalid++;
+      out.push({ id: row.id, status: row.status, u: null, valid: false, reason: "decrypt_failed" });
+      continue;
+    }
+    const chk = await validatePoolCookie(dec.ck || "");
+    const item = {
+      id: row.id, status: row.status, u: dec.u || null,
+      valid: !!chk.ok, reason: chk.ok ? undefined : chk.reason,
+    };
+    if (chk.ok) {
+      valid++;
+      if (chk.name) item.auth_name = chk.name;
+      if (chk.rotated && chk.rotated !== dec.ck) {
+        if (persist) {
+          try {
+            dec.ck = chk.rotated;
+            const payload = await encryptPayload(env, dec);
+            await env.DB.prepare(`UPDATE ghgen_pool SET payload = ? WHERE id = ?`).bind(payload, row.id).run();
+            updated++;
+            item.cookie_updated = true;
+          } catch {
+            item.cookie_update_failed = true;
+          }
+        } else {
+          item.cookie_rotated = true;
+        }
+      }
+    } else {
+      invalid++;
+    }
+    out.push(item);
+  }
+  return json({
+    ok: true, checked: list.length, valid, invalid, updated_cookies: updated,
+    next_after_id: list.length ? lastId : null, done: list.length < limit, results: out,
+  });
+}
+
+// Re-apply cookies to existing pool rows by username (keeps all other fields,
+// including passwords and status). Body: { accounts: [{ u, ck }] }
+async function handlePoolReapplyCookies(request, env) {
+  if (!poolSecretOk(request, env)) return json({ ok: false, error: "unauthorized" }, 401);
+  let body;
+  try { body = await request.json(); } catch { return json({ ok: false, error: "invalid_json" }, 400); }
+  const updates = Array.isArray(body.accounts) ? body.accounts : [];
+  if (!updates.length) return json({ ok: false, error: "no_accounts" }, 400);
+  if (updates.length > 500) return json({ ok: false, error: "too_many" }, 413);
+  const wanted = new Map();
+  for (const a of updates) {
+    const u = String((a && a.u) || "").trim().toLowerCase();
+    const ck = String((a && (a.ck || a.cookie)) || "").trim();
+    if (u && ck) wanted.set(u, ck);
+  }
+  if (!wanted.size) return json({ ok: false, error: "no_valid_updates" }, 400);
+  const rows = await env.DB.prepare(`SELECT id, payload, status FROM ghgen_pool ORDER BY id`).all();
+  let updated = 0, unchanged = 0, scanned = 0;
+  const matched = new Set();
+  for (const row of rows.results || []) {
+    let dec;
+    try { dec = await decryptPayload(env, row.payload); } catch { continue; }
+    scanned++;
+    const key = String(dec.u || "").trim().toLowerCase();
+    if (!wanted.has(key)) continue;
+    matched.add(key);
+    const ck = wanted.get(key);
+    if (dec.ck === ck) { unchanged++; continue; }
+    dec.ck = ck;
+    const payload = await encryptPayload(env, dec);
+    await env.DB.prepare(`UPDATE ghgen_pool SET payload = ? WHERE id = ?`).bind(payload, row.id).run();
+    updated++;
+  }
+  const unmatched = [...wanted.keys()].filter(k => !matched.has(k));
+  return json({ ok: true, requested: wanted.size, scanned, updated, unchanged, unmatched });
+}
+
 // ============================================================
 //  ROUTER
 // ============================================================
@@ -2202,6 +2341,8 @@ export default {
       // pool admin
       if (request.method === "POST" && path === "/api/pool/upload") return await handlePoolUpload(request, env);
       if (request.method === "GET"  && path === "/api/pool/stats")  return await handlePoolStats(request, env);
+      if (request.method === "POST" && path === "/api/pool/recheck") return await handlePoolRecheck(request, env);
+      if (request.method === "POST" && path === "/api/pool/reapply-cookies") return await handlePoolReapplyCookies(request, env);
 
       // pages
       const user = await requireUser(env, request);
