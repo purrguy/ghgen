@@ -2214,7 +2214,7 @@ async function handlePoolRecheck(request, env) {
       ).bind(afterId, limit).all();
   const list = rows.results || [];
   const out = [];
-  let valid = 0, invalid = 0, updated = 0;
+  let valid = 0, invalid = 0, mismatched = 0, updated = 0;
   let lastId = afterId;
   for (const row of list) {
     lastId = Number(row.id);
@@ -2225,13 +2225,17 @@ async function handlePoolRecheck(request, env) {
       continue;
     }
     const chk = await validatePoolCookie(dec.ck || "");
+    const expected = String(dec.u || "").trim().toLowerCase();
+    const authName = String(chk.name || "").trim();
+    const match = !!chk.ok && (!expected || !authName || authName.toLowerCase() === expected);
     const item = {
       id: row.id, status: row.status, u: dec.u || null,
-      valid: !!chk.ok, reason: chk.ok ? undefined : chk.reason,
+      valid: !!chk.ok && match, cookie_valid: !!chk.ok,
+      reason: !chk.ok ? chk.reason : (!match ? "cookie_mismatch" : undefined),
     };
-    if (chk.ok) {
+    if (chk.ok && authName) item.auth_name = authName;
+    if (item.valid) {
       valid++;
-      if (chk.name) item.auth_name = chk.name;
       if (chk.rotated && chk.rotated !== dec.ck) {
         if (persist) {
           try {
@@ -2249,11 +2253,12 @@ async function handlePoolRecheck(request, env) {
       }
     } else {
       invalid++;
+      if (chk.ok) mismatched++;
     }
     out.push(item);
   }
   return json({
-    ok: true, checked: list.length, valid, invalid, updated_cookies: updated,
+    ok: true, checked: list.length, valid, invalid, mismatched_cookies: mismatched, updated_cookies: updated,
     next_after_id: list.length ? lastId : null, done: list.length < limit, results: out,
   });
 }
